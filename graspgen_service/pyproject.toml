@@ -1,0 +1,41 @@
+# The environment of service.py: Linux with an NVIDIA GPU, apart from the arm's own environment in the folder above.
+# The overrides are the GraspGenX recipe that DimOS tested (dimensionalOS/dimos, native/python/graspgenx, Apache-2.0).
+[project]
+name = "graspgen-service"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "graspgenx",
+    "huggingface-hub",
+    "matplotlib>=3.7.1",
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+override-dependencies = [
+    "torch==2.7.1",
+    "torchvision==0.22.1",
+    "yourdfpy>=0.0.60",
+    "trimesh>=4.12",
+    "numpy>=2",
+    "timm>=1.0.17",
+    "huggingface-hub>=0.30,<1",
+    "diffusers>=0.29",
+    "pyopengl>=3.1.5",
+]
+
+[tool.uv.sources]
+graspgenx = { git = "https://github.com/NVlabs/GraspGenX.git", rev = "b9429097728cb1c430dd78b92edf17ba318aad03" }
+torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.extra-build-dependencies]
+sharedarray = ["setuptools>=45,<78"]

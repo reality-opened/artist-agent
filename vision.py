@@ -255,6 +255,7 @@ class BenchObject:
     mean_rgb: tuple[int, int, int]
     hue: int  # OpenCV hue (0..179) of the mean colour
     saturation: int
+    points: np.ndarray  # every point of it, camera mm
 
 
 def find_objects(rgb, depth, K, plane: Plane | None = None, min_h=8.0, max_h=300.0, min_px=150, exclude=None,
@@ -307,8 +308,21 @@ def find_objects(rgb, depth, K, plane: Plane | None = None, min_h=8.0, max_h=300
             centroid=np.median(P, 0), top_center=top_center, height_mm=float(H.max()), length_mm=length,
             width_mm=width, radius_mm=radius,
             px=(float(cent[k][0]), float(cent[k][1])), bbox=(x, y, w, hh), n_points=int(len(ids)),
-            mean_rgb=tuple(int(c) for c in mean), hue=int(hsv[0]), saturation=int(hsv_img[rows, cols, 1].mean())))
+            mean_rgb=tuple(int(c) for c in mean), hue=int(hsv[0]), saturation=int(hsv_img[rows, cols, 1].mean()),
+            points=P))
     return found, plane
+
+
+def still_there(depth, K, points, tol_mm=8.0) -> float | None:
+    """The share of an object's points (camera mm) that the depth image still shows where they were. None when most of
+    them are out of view or behind something nearer, such as the arm: then the image says nothing about the object."""
+    u, v = np.round(project(points, K)).astype(int).T
+    seen = (u >= 0) & (u < depth.shape[1]) & (v >= 0) & (v < depth.shape[0])
+    now, then = depth[v[seen], u[seen]].astype(float), np.asarray(points, float)[seen, 2]
+    known = (now > 0) & (now > then - tol_mm)
+    if known.sum() < 0.3 * len(points):
+        return None
+    return float((np.abs(now - then)[known] <= tol_mm).mean())
 
 
 def segment_distance(points, a, b) -> np.ndarray:

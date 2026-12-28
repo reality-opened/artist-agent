@@ -4,6 +4,7 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
     "cv2-enumerate-cameras>=1.4.0",
+    "httpx>=0.28",
     "lerobot[feetech]~=0.6.1",
     "mcp>=2.3,<3",
     "pyorbbecsdk2==2.1.2",

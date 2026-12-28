@@ -34,8 +34,8 @@ from lerobot.motors import MotorCalibration
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
 from calibration import RigCalibration, file_sha256
-from kinematics import (JOINTS, TICKS_PER_TURN, IKSolution, Kinematics, angle_from_down, joint_bounds_deg, solve_ik,
-                        toward_down)
+from kinematics import (JOINTS, TICKS_PER_TURN, IKSolution, Kinematics, PoseSolution, angle_from_down, joint_bounds_deg,
+                        solve_ik, solve_pose, toward_down)
 from stop_latch import HOW_TO_RESET, StopLatch
 
 GRIPPER = "gripper"
@@ -847,6 +847,33 @@ class Arm:
                 self._check_poses([start + (end - start) * f for f in np.linspace(0, 1, CLEARANCE_SAMPLES)[1:]],
                                       "this joint move", start)
             return self._run([ticks], speed_dps * TICKS_PER_DEG, round(tol_deg * TICKS_PER_DEG), timeout_s)
+
+    def reach(self, tcp_mm, start_deg, tool_point_m=(0.0, 0.0, 0.0), search: bool = True) -> PoseSolution:
+        """How near the arm comes to a full TCP pose (4x4, base mm) within its software limits: solve_pose from the
+        joint readings start_deg. joints_deg in the answer are model angles (reading + offset). Moves nothing."""
+        pose = np.array(tcp_mm, float)
+        pose[:3, 3] /= 1000.0
+        return solve_pose(self.kin, np.asarray(start_deg, float) + self.offsets, pose, self.lo_deg + self.offsets,
+                          self.hi_deg + self.offsets, tool_point_m, search)
+
+    def check_through(self, waypoints_deg, what: str, start_deg=None) -> None:
+        """Refuse joint waypoints (readings, JOINTS order) that move_through would refuse, without moving."""
+        poses, before = [], waypoints_deg[0] if start_deg is None else start_deg
+        for q in waypoints_deg:
+            self._ticks_for(dict(zip(JOINTS, map(float, q))))
+            poses += [before + (np.asarray(q) - before) * f for f in np.linspace(0, 1, CLEARANCE_SAMPLES)[1:]]
+            before = np.asarray(q, float)
+        self._check_poses(poses, what, start_deg)
+
+    def move_through(self, waypoints_deg, speed_dps: float = 20.0, tol_deg: float = 1.0,
+                     timeout_s: float = 40.0) -> MoveReceipt:
+        """One motion through joint waypoints (readings, JOINTS order), all checked before anything moves."""
+        self._require_motion_ok()
+        with self._motion_slot():
+            pos = self._read("Present_Position", list(JOINTS))
+            self.check_through(waypoints_deg, "this path", np.array([self.to_deg(m, pos[m]) for m in JOINTS]))
+            path = [self._ticks_for(dict(zip(JOINTS, map(float, q)))) for q in waypoints_deg]
+            return self._run(path, speed_dps * TICKS_PER_DEG, round(tol_deg * TICKS_PER_DEG), timeout_s)
 
     def _recover_gripper(self) -> None:
         t = self._read("Present_Temperature", [GRIPPER])[GRIPPER]

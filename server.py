@@ -7,9 +7,11 @@ Run: .venv\\Scripts\\python.exe server.py [--sim] [--port COM11] [--wrist-camera
 import argparse
 import atexit
 import functools
+import json
 import tempfile
 import threading
-from dataclasses import dataclass
+import time
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -20,12 +22,17 @@ from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
+import grasping
 import vision
-from arm import JOINTS, Arm, ArmError, ArmState, CartesianReceipt, GraspReceipt, MoveReceipt
+from arm import JOINTS, Arm, ArmError, ArmState, CartesianReceipt, GraspReceipt, LimitError, MoveReceipt
 from autocal import AutoCalibration, AutoCalReport
 from calibration import FIELD_OFFSETS_DEG, file_sha256, full_calibration, recalibrate_camera
+from graspgen import MESH_FORMATS, GraspGen, GraspGenError
+from graspgen_service.service import quaternion
+from kinematics import DOWN, rotation
 from servo import ServoReceipt, identify_marker
 from servo import servo_to as run_servo
+from stop_latch import STATE_DIR
 
 INSTRUCTIONS = """\
 Drives a real SO-101 arm (5 joints + gripper) watched by a fixed Orbbec RGB-D camera; a person may be nearby.
@@ -52,16 +59,23 @@ after a restart, until a person has looked at the arm and cleared it (arm_status
 it: tell the person what happened and wait. A motion whose call is cancelled, times out in the client, or is still running
 when the session ends is stopped the same way. Moves that would bring the gripper close
 to the bench, go past a joint limit, or leave the arm stretched out further than the shoulder can lift back up
-are refused before anything moves. Typical reach: arm_status, look,
-find_objects (or look + locate_point on a pixel), move_to the object's approach_base_mm, then find_marker and
-servo_to for the last few millimetres, small move_by steps while checking with look, grasp; release_torque only
-with confirm=true.
+are refused before anything moves.
+
+To pick something up: arm_status, look, find_objects, propose_grasps for its id, execute_grasp with the best id, look
+again. propose_grasps asks GraspGenX, a model on a GPU elsewhere that knows shapes, or with method="top_down" a plain rule
+that needs nothing; it only lists grasps the arm can carry out and counts why it left out the others. When none is left,
+try the other method (the rule leans the jaws outward, which reaches further), then ask for the object to be moved. By hand instead: move_to the object's approach_base_mm, then find_marker and
+servo_to for the last few millimetres, small move_by steps while checking with look, grasp. release_torque only with
+confirm=true.
 """
 
 REACH_MM = 650.0  # objects further than this from the base (horizontally) are not reported
 APPROACH_MM = 60.0
 RESET_GRIPPER_PCT = 20.0
-READ_ONLY = frozenset({"arm_status", "look", "find_objects", "locate_point"})
+PARTS_DIR = Path(__file__).parent / "parts"  # 3D models for propose_part_grasps
+MAX_CLOUD = 4000  # points of an object kept for grasping
+READ_ONLY = frozenset({"arm_status", "look", "find_objects", "locate_point", "grasp_planner_status", "propose_grasps",
+                       "propose_part_grasps", "check_pose"})
 NEVER_MOVES = READ_ONLY | {"stop", "release_torque", "auto_calibration"}  # no motion to stop when the caller goes away
 
 
@@ -121,6 +135,61 @@ class CalibrationReport:
     note: str
 
 
+@dataclass
+class PlannerStatus:
+    graspgenx: str  # "ready", "not configured" or what is wrong; top_down always works
+    url: str | None
+    weights: list[str]
+    planners: list[str]
+    grippers: list[str]  # what the service knows by name, for other arms
+    parts: list[str]  # models in the parts folder
+
+
+@dataclass
+class GraspReport:
+    id: str  # for execute_grasp
+    score: float  # by the method's own scale: compare only within one answer
+    made_by: str  # diff or obb (GraspGenX), or top_down
+    tip_mm: list[float]  # the point between the jaw tips, base frame
+    approach: list[float]  # the way the jaws point; [0, 0, -1] is straight down
+    angle_deg: float  # between that and the approach asked for
+    orientation: list[float]  # of the arm's TCP frame, base frame, [x, y, z, w]
+    width_mm: float  # of the object between the jaws
+    aim_off_deg: float  # how far the five joints leave the jaws from the proposal: where they point
+    twist_off_deg: float  # and how they are turned
+
+
+@dataclass
+class GraspsReport:
+    grasps: list[GraspReport]  # that the arm can carry out, best first
+    considered: int
+    refused: dict[str, int]  # why the others were left out
+    not_tried: int
+    nearest_angle_deg: float | None  # of all proposals to the approach asked for
+    note: str | None
+
+
+@dataclass
+class PoseReport:
+    reachable: bool
+    problem: str | None
+    off_mm: float
+    aim_off_deg: float
+    twist_off_deg: float
+    joints_deg: dict[str, float]
+
+
+@dataclass
+class Proposed:
+    """A grasp offered to the agent, with what it was planned against."""
+
+    grasp: grasping.Grasp
+    target: str
+    points: np.ndarray  # base mm
+    others: list[np.ndarray]
+    seen_cam: np.ndarray | None  # the object as the camera saw it; None for a part placed by its model
+
+
 class Rig:
     """Lazily opened hardware (or simulation) shared by all tools."""
 
@@ -139,6 +208,9 @@ class Rig:
         self.jacobian = None
         self.serial = "SIM" if args.sim else args.gemini_serial
         self.holding = False  # the last grasp held something and the jaws have not opened since
+        self.clouds: list[np.ndarray] = []  # base mm, one per entry of objects; empty while the camera link is in doubt
+        self.proposed: dict[str, Proposed] = {}
+        self._proposals = 0
         self.auto = None  # the camera-link monitor (autocal.AutoCalibration), set by build()
 
     @property
@@ -153,18 +225,20 @@ class Rig:
                 if self.args.sim:
                     from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
-                    from sim import FIELD_REST_TICKS, BenchScene, SimBus, SimCamera, sim_rig
+                    from sim import FIELD_REST_TICKS, BenchScene, GrippableBall, SimBus, SimCamera, sim_rig
 
                     data = Path(__file__).parent / "tests" / "data"
                     config = SO101FollowerConfig(port="sim", id="exp23_follower", disable_torque_on_disconnect=False,
                                                  calibration_dir=data)
                     cal = SO101Follower(config).calibration
                     bus = SimBus(cal, start_ticks=FIELD_REST_TICKS)
-                    scene = BenchScene(spheres=[((160.0, -160.0, 40.0), 28.0, (40, 80, 220))])
+                    scene = BenchScene(spheres=[((160.0, -160.0, 40.0), 28.0, (40, 80, 220)),
+                                                ((235.0, -70.0, 15.0), 15.0, (235, 130, 30))])
                     arm = Arm(bus, cal, rig=sim_rig(scene, data / "exp23_follower.json", FIELD_OFFSETS_DEG),
                               motor_calibration_sha256=file_sha256(data / "exp23_follower.json"))
                     arm.rest_pose_deg = {m: round(arm.to_deg(m, FIELD_REST_TICKS[m]), 2) for m in JOINTS}
                     self._gemini = SimCamera(scene, bus, arm.kin, joint_offsets_deg=FIELD_OFFSETS_DEG)
+                    bus.world = GrippableBall(scene, arm.kin, 1, FIELD_OFFSETS_DEG)
                     self._arm = arm
                 else:
                     self._arm = Arm.open(self.args.port, self.args.robot_id,
@@ -246,6 +320,34 @@ class Rig:
         if withhold:
             return None, note
         return [np.round(rig.to_base(p), 1).tolist() for p in points_cam], note
+
+    def offer(self, ranked: grasping.Ranked, target: str, points, others, seen_cam, approach) -> list[GraspReport]:
+        """Keep the good grasps for execute_grasp and describe them."""
+        out = []
+        for g in ranked.good:
+            self._proposals += 1
+            name = f"g{self._proposals}"
+            self.proposed[name] = Proposed(g, target, points, others, seen_cam)
+            middle = (grasping.FIXED_JAW_X + grasping.MOVING_JAW_X) / 2
+            tip = g.hand[:3, :3] @ [middle, 0.0, grasping.TIP_Z] + g.hand[:3, 3]
+            tcp = g.hand @ grasping.tcp_in_hand(self.arm.kin)
+            out.append(GraspReport(
+                name, round(g.score, 3), g.made_by, np.round(tip, 1).tolist(), np.round(g.approach, 3).tolist(),
+                round(grasping.angle_deg(g.approach, approach), 1), np.round(quaternion(tcp[:3, :3]), 4).tolist(),
+                g.width_mm, g.aim_off_deg, g.twist_off_deg))
+        return out
+
+    def log_pick(self, name: str, offer: Proposed, receipt: grasping.PickReceipt) -> None:
+        """One line per attempt, with the points it was planned on: what success rates are counted from later."""
+        g, sim = offer.grasp, self.args.sim
+        path = (Path(tempfile.gettempdir()) / "artist-agent-sim-grasps.jsonl") if sim else STATE_DIR / "grasps.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        step = max(1, len(offer.points) // 500)
+        line = dict(at=time.strftime("%Y-%m-%dT%H:%M:%S"), sim=sim, grasp=name, target=offer.target, made_by=g.made_by,
+                    score=g.score, hand=np.round(g.hand, 4).tolist(), width_mm=g.width_mm, aim_off_deg=g.aim_off_deg,
+                    twist_off_deg=g.twist_off_deg, result=asdict(receipt), points=np.round(offer.points[::step], 1).tolist())
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(line) + "\n")
 
     def arm_mask(self):
         """exclude(points_cam) -> True for points on the arm's own body (FK + rig camera pose), or None."""
@@ -458,8 +560,151 @@ def build(args) -> MCPServer:
                 image_px=[round(v, 1) for v in obj.px], bbox_px=list(obj.bbox), mean_rgb=list(obj.mean_rgb),
                 hue=obj.hue, saturation=obj.saturation))
         rig.objects = kept
+        rig.clouds = [rig.arm.rig.to_base(obj.points[::max(1, len(obj.points) // MAX_CLOUD)]) for obj in kept] if base_ok else []
+        rig.proposed.clear()  # their object ids are gone
         note = None if base_ok else rig.to_base([np.zeros(3)], plane)[1]
         return ObjectsReport(reports, base_ok, note)
+
+    def graspgen() -> GraspGen:
+        service = GraspGen.from_env()
+        if service is None:
+            raise GraspGenError("GraspGenX is not configured on this machine (GRASPGEN_URL, GRASPGEN_TOKEN; see "
+                                "graspgen_service/README.md): use method=\"top_down\"")
+        return service
+
+    def direction(approach: list[float] | None) -> np.ndarray:
+        d = DOWN if approach is None else np.asarray(approach, float)
+        if d.shape != (3,) or not np.isfinite(d).all() or np.linalg.norm(d) < 1e-6:
+            raise ArmError("approach must be a direction [x, y, z] in the base frame, e.g. [0, 0, -1] for straight down")
+        return d / np.linalg.norm(d)
+
+    @tool
+    def grasp_planner_status() -> PlannerStatus:
+        """Whether GraspGenX answers, which weights, planners and grippers it offers, and the part models at hand. The
+        first answer after a pause takes up to a minute: its GPU starts from cold."""
+        parts = sorted(p.name for p in PARTS_DIR.glob("*") if p.suffix.lower().lstrip(".") in MESH_FORMATS)
+        try:
+            service = GraspGen.from_env()
+            if service is None:
+                return PlannerStatus("not configured", None, [], [], [], parts)
+            told = service.metadata()
+        except GraspGenError as e:
+            return PlannerStatus(str(e), None, [], [], [], parts)
+        return PlannerStatus("ready", service.url, told["weights"], sorted(told["planners"]), told["grippers"], parts)
+
+    @tool
+    def propose_grasps(object_id: int, method: Literal["graspgenx", "top_down"] = "graspgenx",
+                       approach: list[float] | None = None, max_angle_deg: float = 75.0, limit: int = 5,
+                       weights: Literal["so101", "official"] = "so101", planner: Literal["graspmoe", "diffusion"] = "graspmoe",
+                       num_grasps: int = 400) -> GraspsReport:
+        """Grasps for an object of the last find_objects that this arm can carry out, best first; nothing moves. Each has
+        passed: something between the jaws, no jaw on the object, a neighbour or the bench, the pose and a straight way
+        in within the arm's reach. refused counts why others were left out. approach + max_angle_deg: only grasps coming
+        in within that cone (default: from above). method graspgenx asks the model (weights so101 = tuned for these jaws,
+        official = as released; planner graspmoe adds top-down grasps to the model's own, diffusion does not); top_down is
+        a plain rule for upright things. A score is not a success rate."""
+        if not rig.clouds:
+            raise ArmError("no objects with base-frame points: call find_objects first, and see its frame_note")
+        if not 0 <= object_id < len(rig.clouds):
+            raise ArmError(f"no object {object_id}: the last find_objects has ids 0 to {len(rig.clouds) - 1}")
+        aim, points = direction(approach), rig.clouds[object_id]
+        others = [c for k, c in enumerate(rig.clouds) if k != object_id]
+        note = None
+        if method == "top_down":
+            grasps = grasping.top_down(points, rig.arm.bench_z)
+            considered = len(grasps)
+            if not grasps:
+                note = "wider than the jaws open, from every side"
+        else:
+            told = graspgen().propose({"object": points}, weights=weights, planner=planner, num_grasps=num_grasps,
+                                      limit=num_grasps)["object"]
+            grasps = [grasping.Grasp(pose, float(s), made) for pose, s, made in zip(told.poses, told.scores, told.made_by)]
+            considered, note = told.considered, told.problem
+        ranked = grasping.rank(rig.arm, grasps, points, others, rig.arm.joints_now()[0], aim, max_angle_deg, limit)
+        reports = rig.offer(ranked, f"object {object_id}", points, others, rig.objects[object_id].points, aim)
+        return GraspsReport(reports, considered, ranked.refused, ranked.not_tried,
+                            None if ranked.nearest_angle_deg is None else round(ranked.nearest_angle_deg, 1), note)
+
+    @tool
+    def propose_part_grasps(model: str, x_mm: float, y_mm: float, z_mm: float, yaw_deg: float = 0.0, mm_per_unit: float = 1.0,
+                            approach: list[float] | None = None, max_angle_deg: float = 75.0, limit: int = 5,
+                            weights: Literal["so101", "official"] = "so101",
+                            planner: Literal["graspmoe", "diffusion"] = "graspmoe", num_grasps: int = 400) -> GraspsReport:
+        """As propose_grasps, for a part whose 3D model is in the parts folder (grasp_planner_status lists them) and whose
+        place is known, e.g. a locating slot: the model's origin at a base-frame point, turned by yaw_deg about the
+        vertical. For shiny or thin parts that the depth camera sees badly. The model needs z up as the part lies;
+        mm_per_unit scales it. The part is trusted to be there: look() first."""
+        if Path(model).name != model or not (PARTS_DIR / model).is_file():
+            raise ArmError(f"no model {model!r} in the parts folder; grasp_planner_status lists them")
+        aim, place = direction(approach), np.eye(4)
+        place[:3, :3], place[:3, 3] = rotation([0, 0, 1], np.radians(yaw_deg)), (x_mm, y_mm, z_mm)
+        told = graspgen().propose_for_part(PARTS_DIR / model, mm_per_unit, weights=weights, planner=planner,
+                                           num_grasps=num_grasps, limit=num_grasps)
+        points = told.points_mm @ place[:3, :3].T + place[:3, 3]
+        size = np.linalg.norm(np.ptp(points, axis=0))
+        others = [c for c in rig.clouds if np.linalg.norm(np.median(c, 0) - points.mean(0)) > size / 2]  # not the part itself
+        grasps = [grasping.Grasp(place @ pose, float(s), made) for pose, s, made in zip(told.poses, told.scores, told.made_by)]
+        ranked = grasping.rank(rig.arm, grasps, points, others, rig.arm.joints_now()[0], aim, max_angle_deg, limit)
+        return GraspsReport(rig.offer(ranked, model, points, others, None, aim), told.considered, ranked.refused,
+                            ranked.not_tried,
+                            None if ranked.nearest_angle_deg is None else round(ranked.nearest_angle_deg, 1), told.problem)
+
+    @tool
+    def check_pose(x_mm: float, y_mm: float, z_mm: float, approach: list[float] | None = None,
+                   close_yaw_deg: float | None = None) -> PoseReport:
+        """Whether the arm could put the point between its jaw tips at a base-frame point with the jaws pointing along
+        approach (default straight down) and, if given, closing along the horizontal direction close_yaw_deg (0 = base x,
+        90 = base y; opposite directions count the same). Only calculates: nothing moves, and what is in the way is not
+        looked at. With five joints the jaws lean only in the vertical plane through the base, so most directions are only
+        nearly reached: aim_off_deg and twist_off_deg say how nearly."""
+        aim = direction(approach)
+        yaws = [close_yaw_deg, close_yaw_deg + 180] if close_yaw_deg is not None else range(0, 360, 30)
+        start = rig.arm.joints_now()[0]
+        tries = []
+        for yaw in np.radians(yaws):
+            close = np.array([np.cos(yaw), np.sin(yaw), 0.0])
+            if abs(close @ aim) > 0.95:
+                continue
+            tries.append(grasping.reach_tips(rig.arm, [x_mm, y_mm, z_mm], aim, close, start))
+        if not tries:
+            raise ArmError("the jaws cannot close along the direction they point in: choose another close_yaw_deg")
+        best = min(tries, key=lambda r: (r.off_mm > 3.0, r.aim_off_deg + r.twist_off_deg, r.off_mm))
+        problem, joints = grasping.reach_problem(best), best.joints_deg - rig.arm.offsets
+        if problem is None:
+            try:
+                rig.arm.check_through([joints], "this pose")
+            except LimitError as e:
+                problem = str(e)
+        return PoseReport(problem is None, problem, round(best.off_mm, 1), round(best.aim_off_deg, 1),
+                          round(best.twist_off_deg, 1), {m: round(float(v), 1) for m, v in zip(JOINTS, joints)})
+
+    @tool
+    def execute_grasp(grasp_id: str, speed_deg_s: float = 15.0) -> grasping.PickReceipt:
+        """Carry out a grasp from propose_grasps or propose_part_grasps: check that the object is still where it was seen,
+        plan again from where the arm is, open the jaws, go there, straight in, close, straight back out, check the grip.
+        status lifted = still held after the lift; missed = the jaws closed on nothing; dropped = lost on the way up;
+        anything else = the motion of that stage ended early and the arm stays there. Take the jaws off anything they hold
+        first. Every attempt is logged. All ids expire with it: call find_objects again."""
+        arm = rig.arm
+        arm.require_not_halted()
+        offer = rig.proposed.get(grasp_id)
+        if offer is None:
+            raise ArmError(f"no grasp {grasp_id!r}: ids end with the next find_objects or execute_grasp")
+        if rig.holding:
+            raise ArmError("the jaws still hold the last object: put it down and open them with set_gripper first")
+        if offer.seen_cam is not None:
+            _, depth, K = rig.rgbd(frames=3)
+            share = vision.still_there(depth, K, offer.seen_cam)
+            if share is None or share < 0.6:
+                raise ArmError("the object is hidden, probably behind the arm: park, then find_objects again" if share is None
+                               else "the object is not where it was seen: call find_objects again")
+        if problem := grasping.plan(arm, offer.grasp, offer.points, offer.others, arm.joints_now()[0]):
+            raise ArmError(f"this grasp cannot be reached from where the arm is now: {problem}")
+        rig.proposed.clear()
+        receipt = grasping.pick(arm, offer.grasp, speed_deg_s)
+        rig.holding = receipt.status == "lifted"
+        rig.log_pick(grasp_id, offer, receipt)
+        return receipt
 
     @tool
     def locate_point(u_px: float, v_px: float) -> PointReport:

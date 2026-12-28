@@ -16,8 +16,9 @@ from mcp import ClientSession, StdioServerParameters, stdio_client
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = {"arm_status", "move_joints", "move_to", "move_by", "set_gripper", "grasp", "stop", "release_torque", "park",
          "look", "find_objects", "locate_point", "find_marker", "servo_to", "calibrate_camera", "calibrate_rig",
-         "auto_calibration"}
-READ_ONLY = {"arm_status", "look", "find_objects", "locate_point"}
+         "auto_calibration", "grasp_planner_status", "propose_grasps", "propose_part_grasps", "check_pose", "execute_grasp"}
+READ_ONLY = {"arm_status", "look", "find_objects", "locate_point", "grasp_planner_status", "propose_grasps",
+             "propose_part_grasps", "check_pose"}
 REAL_RIG = ROOT / "calibration" / "rig.json"
 
 

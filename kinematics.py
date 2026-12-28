@@ -81,6 +81,24 @@ class Kinematics:
                 result = result @ r
         return result
 
+    def tool_and_axes(self, radians) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The gripper_frame pose and, for each of JOINTS, a point on its axis and the axis direction (rows): all in the
+        base frame (m), from one pass along the arm. What an analytic Jacobian needs."""
+        chain, link = [], "gripper_frame_link"
+        while link in self.by_child:
+            chain.append(self.by_child[link])
+            link = chain[-1]["parent"]
+        T, points, axes = np.eye(4), np.zeros((len(JOINTS), 3)), np.zeros((len(JOINTS), 3))
+        for joint in reversed(chain):
+            T = T @ joint["origin"]
+            if joint["name"] in JOINTS:
+                k = JOINTS.index(joint["name"])
+                points[k], axes[k] = T[:3, 3], T[:3, :3] @ joint["axis"]
+                r = np.eye(4)
+                r[:3, :3] = rotation(joint["axis"], radians[k])
+                T = T @ r
+        return T, points, axes
+
     def gravity_torque(self, radians, joint: str, point_masses=()) -> float:
         """Static gravity torque (N.m) about `joint`'s axis from every link beyond it plus `point_masses` carried
         beyond it ((kg, base-frame position in m) pairs), base z up. Positive turns the joint toward larger angles."""
@@ -101,6 +119,13 @@ class IKSolution(NamedTuple):
     joints_deg: np.ndarray  # the five arm joints, LeRobot degrees, JOINTS order
     xyz: list[float]  # model gripper_frame position (m, URDF base frame)
     jaw_axis: list[float]  # gripper_frame z axis in the base frame; [0, 0, -1] = jaws down
+
+
+class PoseSolution(NamedTuple):
+    joints_deg: np.ndarray  # the five arm joints, model angles, JOINTS order
+    off_mm: float  # how far the tool point ends from where it was asked to be
+    aim_off_deg: float  # between the jaw axis reached and the one asked for
+    twist_off_deg: float  # how far the jaws end up turned about that axis from what was asked
 
 
 def joint_bounds_deg(
@@ -125,9 +150,14 @@ def joint_bounds_deg(
     return np.array(lo), np.array(hi)
 
 
+def angle_deg(a, b) -> float:
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    return float(np.degrees(np.arccos(np.clip(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)), -1.0, 1.0))))
+
+
 def angle_from_down(axis) -> float:
     """Degrees between a jaw axis and straight down."""
-    return float(np.degrees(np.arccos(np.clip(-np.asarray(axis, float)[2] / np.linalg.norm(axis), -1.0, 1.0))))
+    return angle_deg(axis, DOWN)
 
 
 def toward_down(axis, t: float) -> np.ndarray:
@@ -168,6 +198,61 @@ def _dls(kin: Kinematics, q, target, axis, lo, hi, w: float, pin: bool = False):
         q = np.clip(q + step, lo, hi)
     T = kin.fk(q)
     return q, np.linalg.norm(target - T[:3, 3])
+
+
+def solve_pose(kin: Kinematics, start_deg, pose, lo_deg, hi_deg, tool_point_m=(0.0, 0.0, 0.0), search: bool = True,
+               max_off_mm: float = 3.0) -> PoseSolution:
+    """The arm posture that comes nearest a full gripper_frame pose (4x4, base frame, m).
+
+    Five joints cannot take every pose: the jaws can only tilt in the vertical plane through the shoulder. So the point
+    `tool_point_m` of the gripper frame is put where the pose puts it, the direction of the jaws comes as near as it can,
+    and the solution says how near. Damped least squares with an analytic Jacobian; search tries postures and wrist
+    turns across the workspace, search=False only continues from start (the next step of a path). Among the solutions
+    within max_off_mm the best aimed wins; with none, the one that gets nearest."""
+    lo, hi, start = np.radians(lo_deg), np.radians(hi_deg), np.radians(np.asarray(start_deg, float))
+    pose, offset = np.asarray(pose, float), np.asarray(tool_point_m, float)
+    target, aim, close = pose[:3, :3] @ offset + pose[:3, 3], pose[:3, 2], pose[:3, 0]
+    seeds = [start]
+    if search:
+        T, _, axes = kin.tool_and_axes(start)
+        turn = np.arctan2(target[1], target[0]) - np.arctan2(T[1, 3], T[0, 3])
+        pan = start[0] + np.sign(axes[0, 2]) * ((turn + np.pi) % (2 * np.pi) - np.pi)
+        folds = [lo[1:4] + (hi[1:4] - lo[1:4]) * np.array(f) for f in ((0.35, 0.65, 0.6), (0.6, 0.4, 0.9), (0.6, 0.65, 0.5))]
+        rolls = [lo[4] + (hi[4] - lo[4]) * f for f in (0.15, 0.5, 0.85)]
+        seeds += [np.clip(np.array([pan, *fold, roll]), lo, hi) for fold in folds for roll in rolls]
+
+    def off(q) -> PoseSolution:
+        T = kin.fk(q)
+        untwisted = close - (close @ T[:3, 2]) * T[:3, 2]  # the closing direction asked for, square to the jaws reached
+        return PoseSolution(np.degrees(q), 1000.0 * float(np.linalg.norm(T[:3, :3] @ offset + T[:3, 3] - target)),
+                            angle_deg(T[:3, 2], aim), angle_deg(T[:3, 0], untwisted))
+
+    found = []
+    for q in seeds:
+        q = np.clip(q, lo, hi)
+        for weight, rounds in ((0.1, 60), (0.01, 25)):  # turn the jaws first, then put the point exactly
+            for _ in range(rounds):
+                T, points, axes = kin.tool_and_axes(q)
+                at = T[:3, :3] @ offset + T[:3, 3]
+                err = np.concatenate([target - at, weight * (aim - T[:3, 2]), weight * (close - T[:3, 0])])
+                J = np.vstack([np.cross(axes, at - points).T, weight * np.cross(axes, T[:3, 2]).T,
+                               weight * np.cross(axes, T[:3, 0]).T])
+                step = np.linalg.solve(J.T @ J + 1e-6 * np.eye(5), J.T @ err)
+                stuck = ((q <= lo + 1e-9) & (step < 0)) | ((q >= hi - 1e-9) & (step > 0))
+                if stuck.any():
+                    J[:, stuck] = 0.0
+                    step = np.linalg.solve(J.T @ J + 1e-6 * np.eye(5), J.T @ err)
+                step *= min(1.0, 0.3 / max(np.abs(step).max(), 1e-12))
+                q = np.clip(q + step, lo, hi)
+                if np.abs(step).max() < 1e-5:
+                    break
+        found.append(off(q))
+    near = [s for s in found if s.off_mm <= max_off_mm]
+    if not near:
+        return min(found, key=lambda s: s.off_mm)
+    best = min(s.aim_off_deg + s.twist_off_deg for s in near)
+    return min((s for s in near if s.aim_off_deg + s.twist_off_deg <= best + 1.0),
+               key=lambda s: np.abs(s.joints_deg - np.degrees(start)).max())
 
 
 def solve_ik(kin: Kinematics, start_deg, xyz, down: bool, lo_deg, hi_deg, multi_seed: bool = True, axis=None,

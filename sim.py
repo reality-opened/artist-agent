@@ -58,6 +58,7 @@ class SimBus:
         self.stiction: dict[str, tuple[float, float]] = {}  # motor -> (breakaway, hold): stronger friction than default
         self.trace: dict[str, list[float]] = {}  # motor -> positions after every transaction, for the motors listed
         self.grip_stall: float | None = None
+        self.world = None  # called with this bus after every step of time (GrippableBall)
         self.fail_reads = 0
         self.fail_after = 0  # successful sync_reads still allowed before fail_reads kick in
         self.unplugged = False  # the USB link is gone: nothing answers and the port cannot be opened
@@ -100,6 +101,8 @@ class SimBus:
             dt, self._t = now - self._t, now
             for m in self.pos:
                 self._step(m, dt)
+            if self.world is not None:
+                self.world(self)
 
     def _step(self, m: str, dt: float) -> None:
         goal = self.reg["Goal_Position"][m]
@@ -260,6 +263,44 @@ class BenchScene:
         return rgb.reshape(H, W, 3), np.clip(depth, 0, 65535).astype(np.uint16).reshape(H, W)
 
 
+def joint_angles(bus: SimBus) -> np.ndarray:
+    """The five simulated arm joints as readings, in radians."""
+    from kinematics import JOINTS
+
+    cal = bus.calibration
+    return np.array([(bus.pos[m] - (cal[m].range_min + cal[m].range_max) / 2) * 2 * np.pi / 4095 for m in JOINTS])
+
+
+class GrippableBall:
+    """Makes one ball of the scene something the simulated jaws can close on, carry and let go of. It holds whenever it is
+    between the pads: this exercises the steps of a pick, and says nothing about whether a real grasp would hold."""
+
+    def __init__(self, scene: BenchScene, kin, index: int, joint_offsets_deg):
+        self.scene, self.kin, self.index, self.offsets = scene, kin, index, np.radians(joint_offsets_deg)
+        self.held_at: np.ndarray | None = None  # its centre in the hand frame while the jaws hold it
+
+    def __call__(self, bus: SimBus) -> None:
+        from arm import GRIPPER, Arm
+        from grasping import FIXED_JAW_X, JAW_GAP_MM, MOVING_JAW_X, PAD_FROM_Z, TIP_Z, tcp_in_hand
+
+        centre, radius, color = self.scene.spheres[self.index]
+        tcp = self.kin.fk(joint_angles(bus) + self.offsets)
+        tcp[:3, 3] *= 1000.0
+        hand = tcp @ np.linalg.inv(tcp_in_hand(self.kin))
+        width_tick = Arm.gripper_tick(100.0 * 2 * radius / JAW_GAP_MM)
+        if self.held_at is None:
+            at = (np.asarray(centre) - hand[:3, 3]) @ hand[:3, :3]
+            between = FIXED_JAW_X < at[0] < MOVING_JAW_X and abs(at[1]) < 9 and PAD_FROM_Z < at[2] < TIP_Z
+            bus.grip_stall = width_tick if between and bus.pos[GRIPPER] >= width_tick else None
+            if between and abs(bus.pos[GRIPPER] - width_tick) <= 2:
+                self.held_at = at
+        elif bus.pos[GRIPPER] > width_tick + 20:
+            self.held_at, bus.grip_stall = None, None
+            self.scene.spheres[self.index] = ((centre[0], centre[1], radius), radius, color)
+        else:
+            self.scene.spheres[self.index] = (tuple(hand[:3, :3] @ self.held_at + hand[:3, 3]), radius, color)
+
+
 class SimCamera:
     """The bench scene as the Gemini sees it, with the gripper tape wherever the simulated arm put it."""
 
@@ -267,16 +308,14 @@ class SimCamera:
         """joint_offsets_deg: this world's true model-minus-reading angles (the real arm's are tens of degrees)."""
         from kinematics import JOINTS
 
-        self.scene, self.bus, self.kin, self.joints = scene, bus, kin, JOINTS
+        self.scene, self.bus, self.kin = scene, bus, kin
         self.tape_offset = np.r_[np.asarray(tape_offset_m, float), 1.0]
         self.offsets = np.radians(np.zeros(len(JOINTS)) if joint_offsets_deg is None else joint_offsets_deg)
         self.intrinsics = dict(scene.K)
         self.width, self.height = scene.K["width"], scene.K["height"]
 
     def tape_base_mm(self) -> np.ndarray:
-        cal = self.bus.calibration
-        q = [(self.bus.pos[m] - (cal[m].range_min + cal[m].range_max) / 2) * 2 * np.pi / 4095 for m in self.joints]
-        return (self.kin.fk(np.asarray(q) + self.offsets) @ self.tape_offset)[:3] * 1000.0
+        return (self.kin.fk(joint_angles(self.bus) + self.offsets) @ self.tape_offset)[:3] * 1000.0
 
     def read_rgbd(self, timeout_ms: float = 1000) -> tuple[np.ndarray, np.ndarray]:
         return self.scene.render(tape_base=self.tape_base_mm())
