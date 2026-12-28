@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from arm import Arm, ArmError, LimitError
+from arm import Arm, ArmError, HaltedError, LimitError
 
 # Singular values of the camera-mm-per-base-mm map: the field measured 0.52..0.70 (the tape is not the TCP and
 # turns with the wrist), so the map is not a rotation; outside these bounds the tracking is not believable.
@@ -54,15 +54,17 @@ def identify_marker(arm: Arm, blobs, probe_mm=15.0, speed_dps=15.0, min_move_mm=
     """Which same-coloured blob rides on the arm: lift the arm probe_mm and back, keep the blob that moved.
 
     blobs() -> camera-frame mm centres of every candidate blob. Returns the marker's position before the probe
-    (the arm returns there), or None when no single blob moved with the arm.
+    (the arm returns there), or None when no single blob moved with the arm or the arm did not get there and back.
     """
     before = [np.asarray(p, float) for p in blobs()]
     if not before:
         return None
     up = arm.move_by([0.0, 0.0, probe_mm], speed_dps=speed_dps, tol_mm=1e9, multi_seed=False)
-    after = [np.asarray(p, float) for p in blobs()] if up.move.status in ("reached", "settled") else []
-    arm.move_by([0.0, 0.0, -probe_mm], speed_dps=speed_dps, tol_mm=1e9, multi_seed=False)
-    if not after:
+    if up.move.status not in ("reached", "settled"):
+        return None
+    after = [np.asarray(p, float) for p in blobs()]
+    back = arm.move_by([0.0, 0.0, -probe_mm], speed_dps=speed_dps, tol_mm=1e9, multi_seed=False)
+    if back.move.status not in ("reached", "settled") or not after:
         return None
     moved = [b for b in before if min(np.linalg.norm(a - b) for a in after) >= min_move_mm]
     return moved[0] if len(moved) == 1 else None
@@ -204,6 +206,9 @@ def servo_to(arm: Arm, observe, target_cam, *, tol_mm=5.0, max_iters=20, gain=0.
                                    round(miss, 1), trusted))
             if still >= 3:
                 return receipt("resolution_floor", y, it + 1)
+    except HaltedError as e:
+        notes.append(str(e))
+        return receipt("move_stopped", y, len(steps))
     except ArmError as e:
         notes.append(str(e))
         return receipt("arm_error", y, len(steps))

@@ -60,6 +60,7 @@ class SimBus:
         self.grip_stall: float | None = None
         self.fail_reads = 0
         self.fail_after = 0  # successful sync_reads still allowed before fail_reads kick in
+        self.unplugged = False  # the USB link is gone: nothing answers and the port cannot be opened
         self.writes: list[tuple[str, str, int]] = []
         self.breakaway, self.hold, self.speed = breakaway, hold, speed
         self.latency_s, self.duty_per_tick = latency_s, duty_per_tick
@@ -75,6 +76,8 @@ class SimBus:
     def connect(self, handshake: bool = True) -> None:
         if self._connected:
             raise DeviceAlreadyConnectedError("SimBus already connected")
+        if self.unplugged:
+            raise ConnectionError("Could not connect on port 'sim' (simulated unplugged cable)")
         self._connected, self._t = True, time.monotonic()
 
     def disconnect(self, disable_torque: bool = True) -> None:
@@ -89,6 +92,8 @@ class SimBus:
     def _transaction(self) -> None:
         if not self._connected:
             raise DeviceNotConnectedError("SimBus is not connected")
+        if self.unplugged:
+            raise ConnectionError("no status packet (simulated unplugged cable)")
         time.sleep(self.latency_s)
         with self._lock:
             now = time.monotonic()

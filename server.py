@@ -5,6 +5,7 @@ Run: .venv\\Scripts\\python.exe server.py [--sim] [--port COM11] [--wrist-camera
 """
 
 import argparse
+import atexit
 import functools
 import tempfile
 import threading
@@ -12,10 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import anyio
 import cv2
 import numpy as np
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
 import vision
 from arm import JOINTS, Arm, ArmError, ArmState, CartesianReceipt, GraspReceipt, MoveReceipt
@@ -39,11 +42,15 @@ the gripper with the calibration whenever the arm rests with the jaws as calibra
 within 30 deg of its rest roll): it notes suspect base-frame points, withholds them when the camera has moved, and
 re-fits the camera from those rests by itself.
 
-A session starts from the rest pose: its first tool call (any but stop, release_torque and auto_calibration) first
-parks the arm and closes a wide-open gripper to 20 %, wherever the last session left it (arm_status.session_reset).
+A session starts wherever the last one left the arm, perhaps low, stretched out or holding something: nothing moves until
+you ask for it. Read arm_status and look first, then park if the way is clear. arm_status, look, find_objects and
+locate_point never move the arm; find_marker lifts it 15 mm and back.
 
 Every motion blocks until it ends and returns a receipt; read its status before the next step. One motion at a
-time (a second one is refused as busy); stop() works during a motion. Moves that would bring the gripper close
+time (a second one is refused as busy); stop() works during a motion. A stop stays on: every later motion is refused, also
+after a restart, until a person has looked at the arm and cleared it (arm_status.halted says why it is on). You cannot clear
+it: tell the person what happened and wait. A motion whose call is cancelled, times out in the client, or is still running
+when the session ends is stopped the same way. Moves that would bring the gripper close
 to the bench, go past a joint limit, or leave the arm stretched out further than the shoulder can lift back up
 are refused before anything moves. Typical reach: arm_status, look,
 find_objects (or look + locate_point on a pixel), move_to the object's approach_base_mm, then find_marker and
@@ -54,7 +61,8 @@ with confirm=true.
 REACH_MM = 650.0  # objects further than this from the base (horizontally) are not reported
 APPROACH_MM = 60.0
 RESET_GRIPPER_PCT = 20.0
-NO_RESET = frozenset({"stop", "release_torque", "auto_calibration"})  # tools that never trigger the session-start park
+READ_ONLY = frozenset({"arm_status", "look", "find_objects", "locate_point"})
+NEVER_MOVES = READ_ONLY | {"stop", "release_torque", "auto_calibration"}  # no motion to stop when the caller goes away
 
 
 @dataclass
@@ -132,9 +140,6 @@ class Rig:
         self.serial = "SIM" if args.sim else args.gemini_serial
         self.holding = False  # the last grasp held something and the jaws have not opened since
         self.auto = None  # the camera-link monitor (autocal.AutoCalibration), set by build()
-        self.reset_note: str | None = None
-        self._reset_lock = threading.Lock()
-        self._reset_done = False
 
     @property
     def opened(self) -> bool:
@@ -166,25 +171,15 @@ class Rig:
                                          rest_pose_deg=dict(zip(JOINTS, self.args.rest_pose)))
             return self._arm
 
-    def session_reset(self) -> None:
-        """Once per server process (one agent session), before its first tool that uses the hardware: park, then close
-        a wide-open gripper to RESET_GRIPPER_PCT, wherever the last session left the arm. Never opens the jaws (they may
-        hold something). A refused or failed park lands in reset_note instead of failing the tool; stop() halts it."""
-        with self._reset_lock:
-            if self._reset_done:
-                return
-            arm = self.arm
-            arm.connect()  # a busy port reaches the agent as an error, and its next call tries again
-            self._reset_done = True
-            try:
-                parked = arm.park()
-                note = f"parked ({parked.status})"
-                if parked.status in ("reached", "settled") and arm.joints_now()[1] > RESET_GRIPPER_PCT + 5:
-                    closed = arm.set_gripper(RESET_GRIPPER_PCT)
-                    note += f", gripper closed to {RESET_GRIPPER_PCT:.0f} % ({closed.status})"
-            except (ArmError, ConnectionError, TimeoutError) as e:
-                note = f"not parked: {e}"
-            self.reset_note = f"session start: {note}"
+    def abandon(self, tool: str) -> None:
+        """The caller of a tool that may be moving the arm is gone: nobody is left to watch it or to stop it."""
+        if self._arm is not None:
+            self._arm.stop(f"the caller of {tool} went away before it finished")
+
+    def shut_down(self) -> None:
+        """At exit: only the monitor's own sweep can still be moving the arm here."""
+        if self._arm is not None and self._arm.moving:
+            self._arm.stop("the server ended during a motion")
 
     def gemini(self):
         if self.args.sim:
@@ -303,34 +298,43 @@ def build(args) -> MCPServer:
     auto = AutoCalibration(rig, persist=not args.sim, run_sweep=lambda: calibrate(lambda arm, bench, sha: (
         recalibrate_camera(arm, lambda prior: rig.observe(prior, gate_mm=120.0), bench, sha, rig.serial, args.robot_id))))
     rig.auto = auto
+    atexit.register(rig.shut_down)
 
     def tool(fn):
-        """Register fn; refusals and device errors reach the agent as readable ToolErrors (MCP masks the rest). Unless
-        fn is in NO_RESET, the session-start park runs before it."""
+        """Register fn. Refusals and device errors reach the agent as readable ToolErrors (MCP masks the rest). When the
+        client cancels a call or ends the session, a tool that may be moving the arm stops it. Returns fn itself, for
+        tools that use one another."""
 
-        @functools.wraps(fn)
-        def guarded(*a, **kw):
+        def call(*a, **kw):
             auto.touch()
             try:
-                if fn.__name__ not in NO_RESET:
-                    rig.session_reset()
                 return fn(*a, **kw)
             except (RuntimeError, ConnectionError, TimeoutError, ValueError) as e:
                 hint = " (the monitor's calibrate_camera sweep is running: stop() halts it)" \
                     if auto.state == "sweeping" else ""
                 raise ToolError(f"{type(e).__name__}: {e}{hint}") from e
 
-        return server.tool()(guarded)
+        @functools.wraps(fn)
+        async def guarded(*a, **kw):
+            try:
+                return await anyio.to_thread.run_sync(functools.partial(call, *a, **kw), abandon_on_cancel=True)
+            except anyio.get_cancelled_exc_class():
+                if fn.__name__ not in NEVER_MOVES:
+                    with anyio.CancelScope(shield=True):
+                        await anyio.to_thread.run_sync(rig.abandon, fn.__name__)
+                raise
+
+        server.tool(annotations=ToolAnnotations(read_only_hint=fn.__name__ in READ_ONLY))(guarded)
+        return fn
 
     @tool
     def arm_status() -> ArmState:
         """Joint angles (deg), gripper opening (%), model TCP (base mm) and its height above the bench, torque,
         temperatures, loads, limits, rig calibration, the camera-link monitor (auto_calibration), safety flags
-        (calibration_ok, thermal_lockout, busy), and how the session-start park went (session_reset). Call it first:
-        as a session's first call it runs that park; after that it only reads."""
+        (calibration_ok, thermal_lockout, busy) and halted: why the arm is stopped until a person clears it, or null.
+        Call it first. It only reads."""
         st = rig.arm.state()
         st.auto_calibration = auto.summary()
-        st.session_reset = rig.reset_note
         return st
 
     @tool
@@ -362,8 +366,9 @@ def build(args) -> MCPServer:
     @tool
     def set_gripper(opening_pct: float, speed_deg_s: float = 30.0) -> MoveReceipt:
         """Open or close the jaws to an opening percent (0 = empty jaws closed, 100 = fully open)."""
+        result = rig.arm.set_gripper(opening_pct, speed_deg_s)
         rig.holding = False
-        return rig.arm.set_gripper(opening_pct, speed_deg_s)
+        return result
 
     @tool
     def grasp() -> GraspReceipt:
@@ -375,12 +380,15 @@ def build(args) -> MCPServer:
 
     @tool
     def stop() -> dict[str, str]:
-        """Halt any running motion now and hold position (torque stays on)."""
+        """Halt any running motion now, hold position (torque stays on) and refuse every later motion until a person
+        clears the stop; you cannot. status held = the joints came to rest; idle = nothing was moving; unconfirmed = the arm
+        may still be moving: tell the person to cut its power. The read-only tools and release_torque still work."""
         return {k: str(v) for k, v in rig.arm.stop().items()}
 
     @tool
     def release_torque(which: Literal["gripper", "all"] = "gripper", confirm: bool = False) -> dict[str, str]:
-        """Turn torque off. 'all' lets the arm fall, 'gripper' drops what the jaws hold: requires confirm=true."""
+        """Stop the arm as stop() does, then turn torque off. 'all' lets the arm fall, 'gripper' drops what the jaws hold:
+        requires confirm=true. To let go of an object and carry on, use set_gripper instead."""
         out = {k: str(v) for k, v in rig.arm.release(which, confirm).items()}
         rig.holding = False
         return out
@@ -473,6 +481,8 @@ def build(args) -> MCPServer:
         floor 0..255, lower it for dark tape or a dim room). With
         confirm_by_motion the arm lifts 15 mm and returns, and only the blob that moved with it is accepted, so a
         same-coloured object elsewhere cannot be mistaken for the gripper."""
+        if confirm_by_motion:
+            rig.arm.require_not_halted()
         rig.marker_spec = dict(hue=(hue_low, hue_high), min_sat=min_saturation, min_val=min_value, min_mm=near_mm,
                                max_mm=far_mm)
         blobs = rig.blobs()
@@ -481,6 +491,7 @@ def build(args) -> MCPServer:
         if confirm_by_motion:
             lock = identify_marker(rig.arm, lambda: [b.p for b in rig.blobs()])
             if lock is None:
+                rig.arm.require_not_halted()
                 raise ArmError("no single blob moved with the arm: the tape may be hidden, or the arm did not move")
             b = vision.nearest_blob(rig.blobs(), lock, gate_mm=60)
             if b is None:
@@ -563,6 +574,7 @@ def build(args) -> MCPServer:
                 return rig.bench_plane(depth, K)
 
             new = sweep(arm, bench, arm.motor_calibration_sha256 or "unknown")
+            arm.require_not_halted()
             path = new.save(Path(tempfile.gettempdir()) / "artist-agent-sim-rig.json" if args.sim else
                             Path(__file__).parent / "calibration" / "rig.json", archive=not args.sim)
             arm.use_rig(new)

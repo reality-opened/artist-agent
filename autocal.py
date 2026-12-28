@@ -294,6 +294,9 @@ class AutoCalibration:
     def _maybe_sweep(self, arm, now) -> None:
         if not (self.sweep_armed and self.state == "stale" and self.run_sweep is not None):
             return
+        if arm.halted:
+            self.sweep_armed, self.note = False, "the arm is stopped: auto sweep disarmed"
+            return
         if now - self._last_tool < SWEEP_IDLE_S or any(now - t < SWEEP_GAP_S for t in self._sweeps):
             return
         if len(self._sweeps) >= SWEEP_ATTEMPTS or getattr(self.rig, "holding", False) or arm.lockout or arm.hot:

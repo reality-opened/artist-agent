@@ -20,6 +20,7 @@ ROBOT_ID = "exp23_follower"  # the classmate's original LeRobot id for this arm
 # Arm pose when artist's teleop died on 2026-10-02 (repos/opencode/artist.md).
 LAST_KNOWN_TICKS = {1: 1854, 2: 2336, 3: 2046, 4: 2873, 5: 3311, 6: 866}
 READ_RETRIES = 2
+UNLOAD_ON_HEAT = 1 << 2  # Unloading_Condition: the servo lets go by itself above Max_Temperature_Limit
 
 
 def make_robot(port: str) -> SO101Follower:
@@ -82,11 +83,15 @@ def hw(robot: SO101Follower) -> bool:
         raw = robot.bus.sync_read("Present_Position", normalize=False, num_retry=READ_RETRIES)
         torque = robot.bus.sync_read("Torque_Enable", normalize=False, num_retry=READ_RETRIES)
         temp = robot.bus.sync_read("Present_Temperature", normalize=False, num_retry=READ_RETRIES)
-        print(f"\n{'motor':<14}{'tick':>6}{'value':>9} unit torque tempC")
+        # The only heat protection left when the USB link drops: no program can reach the servos then.
+        cut_off = robot.bus.sync_read("Max_Temperature_Limit", normalize=False, num_retry=READ_RETRIES)
+        unload = robot.bus.sync_read("Unloading_Condition", normalize=False, num_retry=READ_RETRIES)
+        print(f"\n{'motor':<14}{'tick':>6}{'value':>9} unit torque tempC  lets go by itself at")
         for motor in robot.bus.motors:
+            own = f"{cut_off[motor]} C" if unload[motor] & UNLOAD_ON_HEAT else "never (switched off)"
             print(
                 f"{motor:<14}{raw[motor]:>6}{obs[f'{motor}.pos']:>9.2f} {unit(robot, motor):<4}"
-                f"{torque[motor]:>7}{temp[motor]:>6}"
+                f"{torque[motor]:>7}{temp[motor]:>6}  {own}"
             )
         return same
     finally:

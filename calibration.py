@@ -335,7 +335,7 @@ def recalibrate_camera(arm, read_marker, bench_plane, motor_calibration_sha256: 
 
     read_marker(prior_cam_mm | None) -> the locked marker's camera position or None; bench_plane() -> vision.Plane
     of the bench as the camera sees it now. Moves the arm through `poses` around the rest pose (each refused by the
-    arm itself if it would come near the bench) and back to where it started, unless stop() ended a move.
+    arm itself if it would come near the bench) and back to where it started while motion remains permitted.
     """
     start = arm.state().joints_deg
     center = dict(arm.rest_pose_deg or start)
@@ -366,6 +366,7 @@ def recalibrate_camera(arm, read_marker, bench_plane, motor_calibration_sha256: 
     finally:
         if not arm.halted:
             arm.move_joints({m: start[m] for m in JOINTS}, speed_dps)
+    arm.require_not_halted()
     if len(cams) < min_samples:
         raise ValueError(f"only {len(cams)} of {len(poses)} poses saw the marker (need {min_samples}); "
                          f"{len(skipped)} were outside the arm's limits: keep the gripper in the camera's view")
@@ -453,8 +454,8 @@ def full_calibration(arm, read_marker, bench_plane, motor_calibration_sha256: st
     locked marker), or None. The first stage tracks the marker from pose to pose (the old camera pose may be stale);
     each later stage looks where the model fitted so far predicts it, and that model also drives the arm's bench
     guard. Then the `bench` points with the jaws down, by straight lines, and 50 mm up again. Start at the rest pose
-    with the marker locked there. The arm ends where it started. A fit whose leave-one-out error exceeds max_loo_mm is
-    refused, and the arm goes back to the calibration it had."""
+    with the marker locked there. The arm returns to its starting pose while motion remains permitted. A fit whose
+    leave-one-out error exceeds max_loo_mm is refused, and the arm goes back to the calibration it had."""
     from arm import ArmError, LimitError
 
     original, start = arm.rig, arm.state().joints_deg
@@ -519,9 +520,10 @@ def full_calibration(arm, read_marker, bench_plane, motor_calibration_sha256: st
             if r.status not in ("reached", "off_target"):
                 raise RuntimeError(f"calibration move to {xyz} ended {r.status}: {r.move.notes or r.move.blocked or ''}")
             take([r.move.final[m] for m in JOINTS], f"bench point {xyz}")
-        if bench:
+        if bench and not arm.halted:
             with contextlib.suppress(ArmError):  # up first: the way back to the start is a joint move
                 arm.move_by([0.0, 0.0, 50.0], jaws_down=True, speed_dps=speed_dps)
+        arm.require_not_halted()
         if len(cams) < min_samples:
             raise ValueError(f"only {len(cams)} poses saw the marker (need {min_samples}; {skipped} skipped): keep "
                              "the gripper in the camera's view from the rest pose")
@@ -549,4 +551,7 @@ def full_calibration(arm, read_marker, bench_plane, motor_calibration_sha256: st
             notes.append(f"the return to the start pose ended {back.status}")
     except ArmError as e:
         notes.append(f"did not return to the start pose: {e}")
+    if arm.halted:
+        arm.use_rig(original)
+        arm.require_not_halted()
     return make_rig(fit, samples, plane.n, plane.d, robot_id, motor_calibration_sha256, camera_serial, notes=notes)

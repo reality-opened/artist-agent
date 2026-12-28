@@ -5,6 +5,7 @@ Run from the repo root (~40 s, motions run in real time): .venv\\Scripts\\python
 import dataclasses
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -14,9 +15,11 @@ import arm as arm_module
 import calibration
 from arm import GRIPPER, JOINTS, TORQUE_LIMIT, Arm, ArmError, BusyError, LimitError, ThermalError
 from kinematics import angle_from_down
-from sim import FIELD_REST_TICKS, SimBus
+from sim import FIELD_REST_TICKS, SIM_START_TICKS, SimBus
 
 DATA = Path(__file__).parent / "data"
+# The elbow 160 ticks inside its limit: the lead that carries a load must fit in between (the default pose leaves 12).
+ELBOW_CLEAR = {**SIM_START_TICKS, "elbow_flex": 1900}
 
 
 def make(**sim_kw) -> tuple[Arm, SimBus]:
@@ -144,7 +147,7 @@ def test_stop_from_another_call_and_busy_rejection() -> None:
 
 
 def test_gravity_sag_is_compensated_and_never_dropped() -> None:
-    arm, bus = make()
+    arm, bus = make(start_ticks=ELBOW_CLEAR)
     bus.sag["elbow_flex"] = 50.0  # the real elbow sat 26..55 ticks below its goal
     elbow = arm.state().joints_deg["elbow_flex"]
     r = arm.move_joints({"elbow_flex": elbow - 6}, speed_dps=20)
@@ -255,8 +258,40 @@ def test_obstacle_near_the_target_ends_blocked_not_pushed() -> None:
     arm.disconnect()
 
 
-def test_strong_stiction_is_overcome_without_hunting() -> None:
+def test_sag_compensation_never_takes_a_goal_past_the_software_limits() -> None:
+    # December 2026 review: endpoint requests on five axes sent goals past the limits, a wrist under load 45 ticks past.
+    def to_the_end(joint: str, sign: int) -> None:
+        arm, bus = make()
+        arm._check_poses = lambda *a: None  # the bench and load guards refuse some of these poses first
+        lo, hi = arm.bounds[joint]
+        end = hi if sign > 0 else lo
+        bus.pos[joint], bus.reg["Goal_Position"][joint] = float(end - 40 * sign), end - 40 * sign
+        bus.sag[joint] = 60.0 * sign  # the load pulls away from the limit: holding there takes a goal 60 ticks past it
+        r = arm.move_joints({joint: arm.to_deg(joint, end)}, speed_dps=20)
+        sent = [v for name, m, v in bus.writes if name == "Goal_Position" and m == joint]
+        assert lo <= min(sent) and max(sent) <= hi, f"{joint}: goals {min(sent)}..{max(sent)} left {lo}..{hi}"
+        assert r.status == "settled" and any("software limit" in n for n in r.notes), (joint, r)
+        arm.disconnect()
+
+    with ThreadPoolExecutor(5) as pool:
+        for done in [pool.submit(to_the_end, joint, sign) for joint in JOINTS for sign in (1, -1)]:
+            done.result()
+
+
+def test_a_goal_left_outside_the_limits_is_brought_back_in() -> None:
     arm, bus = make()
+    lo, hi = arm.bounds["wrist_flex"]
+    bus.pos["wrist_flex"], bus.reg["Goal_Position"]["wrist_flex"] = float(hi - 5), hi + 60  # as an older build left it
+    bus.reg["Torque_Enable"]["wrist_flex"] = 1
+    bus.sag["wrist_flex"] = 65.0
+    pan = arm.state().joints_deg["shoulder_pan"]
+    assert arm.move_joints({"shoulder_pan": pan + 2}).status in ("reached", "settled")
+    assert bus.reg["Goal_Position"]["wrist_flex"] == hi
+    arm.disconnect()
+
+
+def test_strong_stiction_is_overcome_without_hunting() -> None:
+    arm, bus = make(start_ticks=ELBOW_CLEAR)
     bus.sag["elbow_flex"] = 45.0  # measured: ~78 ticks of lead lifting against gravity, ~0-3 going with it
     bus.stiction["elbow_flex"] = (40.0, 15.0)
     elbow = arm.state().joints_deg["elbow_flex"]
@@ -421,7 +456,8 @@ def test_jaws_down_from_rest_tilts_as_far_as_the_wrist_goes_and_keeps_the_twist(
     assert high.status in ("reached", "off_target") and high.tcp_error_mm < 10, high
     assert 5 < angle_from_down(high.jaw_axis) < 25 and any("jaws_down" in n for n in high.move.notes), high
     low = arm.move_by([0.0, 0.0, -45.0], jaws_down=True, speed_dps=40)
-    assert low.status in ("reached", "off_target") and angle_from_down(low.jaw_axis) < 5, low
+    # wrist_flex is asked for its very limit here, where no goal may lead it on: it can rest a degree short
+    assert low.status in ("reached", "off_target") and angle_from_down(low.jaw_axis) < 6, low
     assert abs(arm.state().joints_deg["wrist_roll"] - roll) < 2, "jaws_down twisted the jaws"
     print(f"  jaws_down from rest: {angle_from_down(high.jaw_axis):.0f} deg off vertical 9 cm up, "
           f"{angle_from_down(low.jaw_axis):.1f} deg 4.5 cm up")

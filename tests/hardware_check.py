@@ -6,6 +6,8 @@ space of ~10 cm around the gripper; nothing else may own the serial port (artist
     .venv\\Scripts\\python.exe -m tests.hardware_check --recalibrate-camera # + camera recalibration (rewrites rig.json)
 
 Every check prints PASS/FAIL with its numbers; images and a JSON report go to tests/hardware_runs/<time>/.
+The last check stops the arm in mid-motion, and that stop stays on: look at the arm, then clear it yourself with
+.venv\\Scripts\\python.exe stop_latch.py reset
 """
 
 import argparse
@@ -55,6 +57,9 @@ async def scenario(run: Run, opts) -> None:
                 run.check("arm_status", False, err)
                 return
             hot = max(st["temperature_c"].values())
+            if st["halted"]:
+                run.check("arm_status / preconditions", False, f"stopped: {st['halted']}; python stop_latch.py reset")
+                return
             safe = (st["calibration_ok"] and not st["thermal_lockout"] and hot < 45 and st["tcp_above_bench_mm"] > 60)
             run.check("arm_status / preconditions", safe,
                       f"calibration_ok={st['calibration_ok']} max {hot} C, TCP {st['tcp_above_bench_mm']} mm above the bench,"
@@ -122,20 +127,6 @@ async def scenario(run: Run, opts) -> None:
             run.check("bench refusal (no motion)", low.is_error and "bench" in text(low) and still < 0.5,
                       f"{text(low)[:90]} | moved {still:.2f} deg")
 
-            pan = st2["joints_deg"]["shoulder_pan"]
-            task = asyncio.create_task(call(s, "move_joints", targets={"shoulder_pan": pan + 15}, speed_deg_s=5))
-            await asyncio.sleep(1.2)
-            busy, berr = await call(s, "move_by", dx_mm=0, dy_mm=0, dz_mm=5)
-            stop, _ = await call(s, "stop")
-            mv, _ = await task
-            await asyncio.sleep(0.8)
-            st3, _ = await call(s, "arm_status")
-            coast = abs(st3["joints_deg"]["shoulder_pan"] - mv["final"]["shoulder_pan"]) if mv else 99
-            run.check("busy + stop mid-move", busy is None and "another motion" in (berr or "") and mv is not None and
-                      mv["status"] == "stopped" and coast < 3,
-                      f"stop {stop}, moved {mv and mv['final']['shoulder_pan'] - pan:+.1f} deg of +15, coasted {coast:.2f} deg")
-            r, _ = await call(s, "move_joints", targets={"shoulder_pan": pan}, speed_deg_s=10)
-
             r, err = await call(s, "set_gripper", opening_pct=60)
             run.check("set_gripper 60%", r is not None and r["status"] in ("reached", "settled"),
                       err or f"{r['status']}, opening {r['final'].get('gripper')} %")
@@ -172,6 +163,24 @@ async def scenario(run: Run, opts) -> None:
                              f"TCP {st['tcp_above_bench_mm']} mm above the bench")
             run.check("temperatures after the run", max(st["temperature_c"].values()) < 50,
                       f"{st['temperature_c']}")
+
+            # A pan and a lift, so that one joint carries the arm: slow, a few degrees, and the last motion of the run.
+            start = st["joints_deg"]
+            task = asyncio.create_task(call(s, "move_joints", targets={"shoulder_pan": start["shoulder_pan"] + 15,
+                                                                       "elbow_flex": start["elbow_flex"] - 15}, speed_deg_s=5))
+            await asyncio.sleep(1.2)
+            busy, berr = await call(s, "move_by", dx_mm=0, dy_mm=0, dz_mm=5)
+            stop, _ = await call(s, "stop")
+            mv, _ = await task
+            await asyncio.sleep(0.8)
+            st3, _ = await call(s, "arm_status")
+            after = {m: st3["joints_deg"][m] - mv["final"][m] for m in ("shoulder_pan", "elbow_flex")} if mv else {}
+            run.check("busy + stop mid-move", busy is None and "another motion" in (berr or "") and mv is not None and
+                      mv["status"] == "stopped" and max(map(abs, after.values())) < 1,
+                      f"stop {stop}, moved {mv and mv['final']['shoulder_pan'] - start['shoulder_pan']:+.1f} deg of +15, "
+                      f"then drifted {after} deg")
+            again, err = await call(s, "park")
+            run.check("the stop stays on", again is None and "a person" in (err or ""), err or f"moved again: {again}")
 
 
 def main() -> int:

@@ -5,7 +5,10 @@ Run from the repo root (~2-3 min): .venv\\Scripts\\python.exe -m tests.test_serv
 import asyncio
 import base64
 import hashlib
+import json
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters, stdio_client
@@ -14,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TOOLS = {"arm_status", "move_joints", "move_to", "move_by", "set_gripper", "grasp", "stop", "release_torque", "park",
          "look", "find_objects", "locate_point", "find_marker", "servo_to", "calibrate_camera", "calibrate_rig",
          "auto_calibration"}
+READ_ONLY = {"arm_status", "look", "find_objects", "locate_point"}
 REAL_RIG = ROOT / "calibration" / "rig.json"
 
 
@@ -44,7 +48,9 @@ async def scenario() -> None:
 
             st = data(await session.call_tool("arm_status", {}))
             assert st["calibration_ok"] and st["busy"] is False and "simulation" in st["rig_calibration"], st
-            assert st["session_reset"] == "session start: parked (reached)", st["session_reset"]
+            assert st["halted"] is None and not any(st["torque"].values()), "the first status call must not touch the arm"
+            read_only = {n for n, t in tools.items() if t.annotations.read_only_hint}
+            assert read_only == READ_ONLY, read_only
             assert st["tcp_above_bench_mm"] > 100, st["tcp_above_bench_mm"]
 
             refused = await session.call_tool("release_torque", {"which": "all"})
@@ -86,17 +92,6 @@ async def scenario() -> None:
                   f"{servo['iterations']} steps ({servo['duration_s']} s)")
             assert servo["status"] in ("reached", "resolution_floor") and servo["error_mm"] <= 8, servo
 
-            pan = data(await session.call_tool("arm_status", {}))["joints_deg"]["shoulder_pan"]
-            slow = asyncio.create_task(session.call_tool("move_joints", {"targets": {"shoulder_pan": pan - 40},
-                                                                         "speed_deg_s": 8}))
-            await asyncio.sleep(1.5)
-            busy = await session.call_tool("move_by", {"dx_mm": 0, "dy_mm": 0, "dz_mm": 5})
-            assert busy.is_error and "another motion" in text(busy), text(busy)
-            stopped = data(await session.call_tool("stop", {}))
-            moved = data(await slow)
-            assert stopped["status"] == "held" and moved["status"] == "stopped", (stopped, moved)
-            print(f"  stop mid-move: pan stopped after {moved['final']['shoulder_pan'] - pan:+.1f} deg of -40")
-
             for name in ("calibrate_camera", "calibrate_rig"):
                 refused = await session.call_tool(name, {})
                 assert refused.is_error and "confirm=true" in text(refused), text(refused)
@@ -118,6 +113,31 @@ async def scenario() -> None:
             assert grasp["held"] is False and "nothing" in grasp["reason"], grasp
             park = data(await session.call_tool("park", {}))
             assert park["status"] in ("reached", "settled"), park
+
+            pan = data(await session.call_tool("arm_status", {}))["joints_deg"]["shoulder_pan"]
+            slow = asyncio.create_task(session.call_tool("move_joints", {"targets": {"shoulder_pan": pan - 40},
+                                                                         "speed_deg_s": 8}))
+            await asyncio.sleep(1.5)
+            busy = await session.call_tool("move_by", {"dx_mm": 0, "dy_mm": 0, "dz_mm": 5})
+            assert busy.is_error and "another motion" in text(busy), text(busy)
+            stopped = data(await session.call_tool("stop", {}))
+            moved = data(await slow)
+            assert stopped["status"] == "held" and moved["status"] == "stopped", (stopped, moved)
+            print(f"  stop mid-move: pan stopped after {moved['final']['shoulder_pan'] - pan:+.1f} deg of -40")
+
+            state = data(await session.call_tool("arm_status", {}))
+            assert "stop was called" in state["halted"] and any(state["torque"].values())
+            assert data(await session.call_tool("stop", {}))["status"] == "idle"
+            assert not (await session.call_tool("look", {})).is_error
+            for name, args in (("move_by", {"dx_mm": 0, "dy_mm": 0, "dz_mm": 5}),
+                               ("set_gripper", {"opening_pct": 90}), ("find_marker", {}), ("park", {}),
+                               ("calibrate_camera", {"confirm": True})):
+                refused = await session.call_tool(name, args)
+                assert refused.is_error and "a person" in text(refused), (name, text(refused))
+            released = data(await session.call_tool("release_torque", {"which": "all", "confirm": True}))
+            assert released["status"] == "released"
+            state = data(await session.call_tool("arm_status", {}))
+            assert state["halted"] and not any(state["torque"].values())
     assert digest(REAL_RIG) == rig_before, "a simulation run modified the real calibration/rig.json"
 
 
@@ -125,31 +145,71 @@ def test_mcp_session_in_sim() -> None:
     asyncio.run(scenario())
 
 
-def test_session_start_parks_once() -> None:
+def test_reading_tools_never_touch_an_arm_left_away_from_rest() -> None:
     import argparse
 
     import server
-    from arm import JOINTS
+    from sim import FIELD_REST_TICKS
 
-    rig = server.Rig(argparse.Namespace(sim=True, gemini_serial="SIM"))
-    arm = rig.arm
-    rest = dict(arm.rest_pose_deg)
-    left = arm.move_joints({"shoulder_pan": rest["shoulder_pan"] + 20, "elbow_flex": rest["elbow_flex"] - 15,
-                            "gripper": 80}, speed_dps=40)  # where a previous session might have left it
-    assert left.status in ("reached", "settled"), left
-    rig.session_reset()
-    st = arm.state()
-    assert all(abs(st.joints_deg[m] - rest[m]) < 1.5 for m in JOINTS), (st.joints_deg, rest)
-    assert abs(st.gripper_opening_pct - server.RESET_GRIPPER_PCT) < 5, st.gripper_opening_pct  # set_gripper: 2 deg
-    assert rig.reset_note == "session start: parked (reached), gripper closed to 20 % (reached)", rig.reset_note
-    arm.move_joints({"shoulder_pan": rest["shoulder_pan"] + 10}, speed_dps=40)
-    rig.session_reset()  # once per server process: later calls leave the arm where the agent put it
-    assert abs(arm.state().joints_deg["shoulder_pan"] - rest["shoulder_pan"] - 10) < 1.5
-    arm.disconnect()
+    device = server.Rig(argparse.Namespace(sim=True, gemini_serial="SIM", robot_id="exp23_follower"))
+    bus = device.arm.bus
+    for motor, tick in {"shoulder_pan": FIELD_REST_TICKS["shoulder_pan"] + 200, "gripper": 1100}.items():
+        bus.pos[motor], bus.reg["Goal_Position"][motor] = float(tick), tick
+    real, server.Rig = server.Rig, lambda args: device
+    try:
+        mcp = server.build(device.args)
+    finally:
+        server.Rig = real
+    left = dict(bus.pos)
+    for name, args in (("arm_status", {}), ("look", {}), ("find_objects", {}), ("locate_point", {"u_px": 500, "v_px": 300})):
+        assert not asyncio.run(mcp.call_tool(name, args)).is_error, name
+    assert bus.writes == [] and bus.pos == left, bus.writes[:3]
+    device.auto.close()
+    device.arm.disconnect()
+
+
+def test_a_client_that_goes_away_mid_motion_stops_the_arm() -> None:
+    process = subprocess.Popen([sys.executable, str(ROOT / "server.py"), "--sim"], cwd=str(ROOT), stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE)
+    sent = 0
+
+    def post(method: str, params: dict) -> int:
+        nonlocal sent
+        sent += 1
+        process.stdin.write((json.dumps(dict(jsonrpc="2.0", id=sent, method=method, params=params)) + "\n").encode())
+        process.stdin.flush()
+        return sent
+
+    def ask(method: str, params: dict) -> dict:
+        wanted = post(method, params)
+        for line in process.stdout:
+            message = json.loads(line)
+            if message.get("id") == wanted:
+                return message["result"]
+        raise AssertionError(f"the server ended before it answered {method}")
+
+    def status() -> dict:
+        return ask("tools/call", dict(name="arm_status", arguments={}))["structuredContent"]
+
+    try:
+        ask("initialize", dict(protocolVersion="2025-06-18", capabilities={}, clientInfo=dict(name="test", version="0")))
+        process.stdin.write(b'{"jsonrpc": "2.0", "method": "notifications/initialized"}\n')
+        pan = status()["joints_deg"]["shoulder_pan"]
+        post("tools/call", dict(name="move_joints", arguments=dict(targets=dict(shoulder_pan=pan - 80), speed_deg_s=5)))
+        while abs(status()["joints_deg"]["shoulder_pan"] - pan) < 2:
+            pass
+        left = time.monotonic()
+        process.stdin.close()
+        process.wait(30)
+        took = time.monotonic() - left
+        print(f"  the server ended {took:.1f} s after its client went away, 16 s into which the arm was asked to move")
+        assert took < 5, f"the arm kept moving for {took:.1f} s with nobody there"
+    finally:
+        process.kill()
 
 
 if __name__ == "__main__":
-    test_session_start_parks_once()
-    print("ok test_session_start_parks_once")
-    test_mcp_session_in_sim()
-    print("ok test_mcp_session_in_sim")
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)

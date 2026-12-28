@@ -5,12 +5,14 @@ torque adopts the held pose, communication faults keep torque on, a hot gripper 
 consecutive plausible temperature readings before acting, Torque_Limit 500 / gripper 250. Added for an agent:
 per-request receipts; a goal leash, so a blocked joint never banks more than LEASH ticks of travel to release
 later; stall detection by lack of progress (load saturates at Torque_Limit, so a load threshold cannot see a
-jam); staged thermal handling instead of dropping the arm at 55 C; a stop() that never waits for the motion.
+jam); staged thermal handling instead of dropping the arm at 55 C; a stop() that never waits for the motion to finish
+and stays on until a person clears it (stop_latch.py); goals that never leave the software limits.
 
 Gravity: with the servos' P gain of 16 a loaded joint holds only while its goal leads its position (measured on
 the arm 2026-10-08: the elbow sat 26..55 ticks short). So a motion starts from the goal the servo is holding,
 never from the measured position (that would drop the arm), ends by nudging the goal on until the joint really
-is at the target (sag compensation, arm joints only), and on stop/timeout simply stops moving the goal.
+is at the target (sag compensation, arm joints only). On timeout the goal just stops moving; on stop it is also drawn
+back to the lead that carries the load, so the joint neither travels on nor drops (_hold).
 
 API units: joints in LeRobot degrees (zero = calibration range midpoint, i.e. the pose the arm was held in during
 motor calibration), gripper as an opening percent (0 = empty jaws closed, 100 = fully open, from the field gripper
@@ -34,6 +36,7 @@ from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 from calibration import RigCalibration, file_sha256
 from kinematics import (JOINTS, TICKS_PER_TURN, IKSolution, Kinematics, angle_from_down, joint_bounds_deg, solve_ik,
                         toward_down)
+from stop_latch import HOW_TO_RESET, StopLatch
 
 GRIPPER = "gripper"
 MOTORS = (*JOINTS, GRIPPER)
@@ -78,6 +81,11 @@ SETTLE_CYCLES, SETTLE_TIMEOUT_S = 3, 4.0
 COMP_RATE, COMP_CAP, COMP_STUCK_S, COMP_INNER = 90.0, 0.95, 0.2, 4
 PINNED_S = 0.6  # at the lead cap this long without moving: not stiction but an obstacle (or the arm's own fold)
 SLOW_READ_S = 0.5
+# Ending a stopped motion (_hold): a joint in free motion leads its position by its load plus FREE_LAG (pan at 6 deg/s,
+# 2026-10-08: ~13 ticks); one that covered under half of its goal's advance over the last HOLD_WINDOW_S, or trails it by the
+# whole leash, is not in free motion; at rest is HOLD_CYCLES cycles in a row without moving.
+FREE_LAG, HOLD_WINDOW_S, HOLD_CYCLES, HOLD_TIMEOUT_S = 13, 0.15, 3, 0.8
+LINK_LOST_AFTER = 3  # reads failed in a row, one a second, before the watchdog takes the USB link for lost
 WARN_C, LOCKOUT_C, RELEASE_C, GRIPPER_RELAX_C = 50, 58, 66, 55
 PLAUSIBLE_C = (5, 100)
 CONSECUTIVE = 3
@@ -118,6 +126,10 @@ class LimitError(ArmError):
 
 class ThermalError(ArmError):
     pass
+
+
+class HaltedError(ArmError):
+    """The software stop is on."""
 
 
 @dataclass
@@ -183,19 +195,20 @@ class ArmState:
     joint_offsets_deg: dict[str, float]
     rig_calibration: str  # where the offsets / camera pose come from, and how good they are
     busy: bool
+    halted: str | None  # why the software stop is on: nothing moves until a person clears it
     thermal_lockout: bool
     hot: list[str]
     gripper_relaxed: bool
     watchdog_error: str | None
     auto_calibration: str | None = None  # the server's camera-link monitor, when it runs one
-    session_reset: str | None = None  # the server's park at the start of an agent session
 
 
 class Arm:
     def __init__(self, bus, calibration: dict[str, MotorCalibration], kin: Kinematics | None = None,
                  rest_pose_deg: dict[str, float] | None = None, robot=None, rig: RigCalibration | None = None,
-                 motor_calibration_sha256: str | None = None):
+                 motor_calibration_sha256: str | None = None, latch: StopLatch | None = None):
         self.bus, self.cal, self.kin = bus, calibration, kin or Kinematics()
+        self.latch = latch or StopLatch()
         self._robot = robot  # keeps LeRobot's object alive; its __del__ disconnects (torque kept: see open())
         self.rest_pose_deg = rest_pose_deg
         self.mid = {m: (c.range_min + c.range_max) / 2 for m, c in calibration.items()}
@@ -205,7 +218,10 @@ class Arm:
         self._state_lock = threading.RLock()
         self._connect_lock = threading.Lock()
         self._motion = threading.Lock()
-        self._moving, self._stop, self._held = threading.Event(), threading.Event(), threading.Event()
+        self._moving, self._at_rest = threading.Event(), threading.Event()  # at rest: no goal is being driven
+        self._at_rest.set()
+        self._hold_problem: str | None = None
+        self._powered = False  # some motor's torque is on, as far as the last look says
         self._watch_stop = threading.Event()
         self._watchdog: threading.Thread | None = None
         self._configured: set[str] = set()
@@ -255,7 +271,8 @@ class Arm:
         if rig == "auto":
             rig = RigCalibration.load()
         return cls(robot.bus, robot.calibration, robot=robot, rig=rig,
-                   motor_calibration_sha256=file_sha256(robot.calibration_fpath), **kw)
+                   motor_calibration_sha256=file_sha256(robot.calibration_fpath), latch=StopLatch.for_robot(robot_id),
+                   **kw)
 
     # --- units ---------------------------------------------------------------------------------------------
     def to_tick_f(self, motor: str, deg: float) -> float:
@@ -364,6 +381,7 @@ class Arm:
 
     def _write_goals(self, goals: dict[str, int]) -> None:
         with self._bus_lock:
+            self.require_not_halted()
             self.bus.sync_write("Goal_Position", goals, normalize=False)
 
     def connect(self) -> None:
@@ -384,9 +402,10 @@ class Arm:
                     self.mismatches.append(f"{m}: motor offset/min/max {got.homing_offset}/{got.range_min}/"
                                            f"{got.range_max}, file {want.homing_offset}/{want.range_min}/{want.range_max}")
             self.calibration_ok = not self.mismatches
-            self._watch_stop.clear()
-            self._watchdog = threading.Thread(target=self._watch, name="arm-watchdog", daemon=True)
-            self._watchdog.start()
+            if self._watchdog is None or not self._watchdog.is_alive():
+                self._watch_stop.clear()
+                self._watchdog = threading.Thread(target=self._watch, name="arm-watchdog", daemon=True)
+                self._watchdog.start()
 
     def disconnect(self) -> None:
         """Close the port with torque left exactly as it is."""
@@ -414,8 +433,8 @@ class Arm:
             tcp_mm=[round(float(v), 1) for v in xyz], jaw_axis=[round(float(v), 3) for v in axis],
             tcp_above_bench_mm=round(float(xyz[2] - self.bench_z), 1), limits=self.limits_api(),
             joint_offsets_deg={m: round(float(v), 2) for m, v in zip(JOINTS, self.offsets)},
-            rig_calibration=self.rig_note, busy=self._moving.is_set(), thermal_lockout=self.lockout, hot=self.hot,
-            gripper_relaxed=self.gripper_relaxed, watchdog_error=self.watchdog_error)
+            rig_calibration=self.rig_note, busy=self.moving, halted=self.latch.reason, thermal_lockout=self.lockout,
+            hot=self.hot, gripper_relaxed=self.gripper_relaxed, watchdog_error=self.watchdog_error)
 
     # --- safety --------------------------------------------------------------------------------------------
     def _check_thermal(self, temps: dict[str, int]) -> str | None:
@@ -447,18 +466,37 @@ class Arm:
             return None
 
     def _watch(self) -> None:
+        """Temperatures once a second between motions. When the reads keep failing the USB link is gone: servos that were
+        on hold their last goals with nobody reading how hot they get. Nothing can reach them then, so stop for good and
+        keep reopening the port, to supervise them again as soon as it is back."""
+        failures = 0
         while not self._watch_stop.wait(1.0):
             try:
+                if failures >= LINK_LOST_AFTER:
+                    self._reopen()
                 with self._state_lock:
                     if self._moving.is_set():
                         continue
-                    if any(self._read("Torque_Enable").values()):
+                    self._powered = any(self._read("Torque_Enable").values())
+                    if self._powered:
                         self._check_thermal(self._read("Present_Temperature"))
-                self.watchdog_error = None
+                self.watchdog_error, failures = None, 0
             except Exception as e:
+                failures += 1
                 self.watchdog_error = repr(e)
+                if failures == LINK_LOST_AFTER and self._powered:
+                    self.latch.set("lost contact with the motors (USB link) while they were on: they may still be holding, "
+                                   "with nobody reading their temperature")
+
+    def _reopen(self) -> None:
+        with self._connect_lock, self._bus_lock:
+            if self.bus.is_connected:
+                self.bus.disconnect(disable_torque=False)
+            self.bus.connect()
+            self._configured.clear()  # servos that lost power are back at their own torque limit
 
     def _require_motion_ok(self) -> None:
+        self.require_not_halted()
         self.connect()
         if not self.calibration_ok:
             raise ArmError("motor EEPROM calibration differs from the calibration file; refusing to move "
@@ -469,8 +507,12 @@ class Arm:
 
     @property
     def halted(self) -> bool:
-        """stop() ended the last motion: nothing may move the arm again until the agent asks for a motion."""
-        return self._held.is_set()
+        """The software stop is on: nothing moves the arm again until a person clears it."""
+        return self.latch.reason is not None
+
+    def require_not_halted(self) -> None:
+        if reason := self.latch.reason:
+            raise HaltedError(f"the arm is stopped: {reason}. {HOW_TO_RESET}")
 
     @contextmanager
     def _motion_slot(self):
@@ -478,32 +520,77 @@ class Arm:
             raise BusyError("another motion is running: wait for its receipt or call stop()")
         try:
             with self._state_lock:
+                self.require_not_halted()
                 self._moving.set()
-            self._stop.clear()
-            self._held.clear()
             yield
         finally:
             self._moving.clear()
             self._motion.release()
 
-    def stop(self) -> dict:
-        """Halt the running motion now: its goals stop advancing, so each joint keeps only the lead it holds with
-        (at most a leash). With no motion running there is nothing to stop, and nothing is written."""
-        self._stop.set()
-        if not self._moving.is_set():
-            return dict(status="idle", note="no motion was running; the arm keeps holding its goals")
-        if self._held.wait(1.0):
+    def stop(self, why: str = "stop was called") -> dict:
+        """Stop the running motion now and refuse every later one until a person clears the stop. Torque stays on: the
+        joints hold where they are, a gripper that is not part of the motion keeps its grip, and an arm at rest is left
+        exactly as it is."""
+        idle = self._at_rest.is_set()
+        problem = self.latch.set(why)
+        result = dict(status="idle", note="nothing was moving; the arm keeps holding") if idle else self._await_rest()
+        return result if problem is None else {**result, "problem": problem}
+
+    def _await_rest(self) -> dict:
+        if self._at_rest.wait(1.5):
+            if self._hold_problem is not None:
+                return dict(status="unconfirmed", note=self._hold_problem)
             return dict(status="held", by="executor")
-        if self._bus_lock.acquire(timeout=0.5):  # the executor is stuck in a bus call: stop the joints here
+        if self._bus_lock.acquire(timeout=0.5):  # the executor is stuck between bus calls: stop the joints here
             try:
                 pos = self.bus.sync_read("Present_Position", normalize=False, num_retry=2)
                 torque = self.bus.sync_read("Torque_Enable", normalize=False, num_retry=2)
-                self.bus.sync_write("Goal_Position", {m: pos[m] for m in pos if torque[m]}, normalize=False)
+                goals = {m: pos[m] for m in pos if torque[m]}
+                if goals:
+                    self.bus.sync_write("Goal_Position", goals, normalize=False)
                 return dict(status="held", by="stop",
                             note="executor unresponsive: goals set to the measured positions, loaded joints may sag")
+            except (ConnectionError, TimeoutError) as e:
+                return dict(status="unconfirmed", note=f"{e}: if the arm still moves, cut its power")
             finally:
                 self._bus_lock.release()
-        return dict(status="unconfirmed", note="the bus did not answer within 0.5 s")
+        return dict(status="unconfirmed", note="the bus did not answer: if the arm still moves, cut its power")
+
+    def _hold(self, motors, goal: dict[str, float], rest_lead: dict[str, int], track, span) -> tuple[dict, str | None]:
+        """Bring a stopped motion to rest where it is: (last positions, None once no joint moves else what went wrong).
+        Freezing the goals is not enough: each still leads its joint by what the motion needed, so the joint travels on,
+        or keeps pushing at whatever it ran into. Goals set to the measured positions drop the lead that carries the
+        load, and the arm sinks. So a joint that kept up with its goal keeps its present lead less FREE_LAG, one that was
+        held back gets the lead it carried its load with before the motion, and whatever still moves after that is braked
+        by as much as it moved."""
+        pos: dict[str, int] = {}
+        try:
+            pos = self._read("Present_Position", motors)
+            hold = {}
+            for m in motors:
+                _, p_old, g_old = next(seen for seen in track[m] if seen[0] >= track[m][-1][0] - HOLD_WINDOW_S)
+                advance, lead = goal[m] - g_old, goal[m] - pos[m]
+                if abs(advance) >= 2:
+                    kept_up = (pos[m] - p_old) / advance >= 0.5 and abs(lead) < 0.9 * LEASH
+                    lead = lead - math.copysign(FREE_LAG, advance) if kept_up else rest_lead[m]
+                hold[m] = pos[m] + lead
+            still, deadline = 0, time.monotonic() + HOLD_TIMEOUT_S
+            while still < HOLD_CYCLES:
+                if time.monotonic() > deadline:
+                    return pos, "stopped, but a joint is still moving: if it does not come to rest, cut the arm's power"
+                hold = {m: float(np.clip(hold[m], *span[m])) for m in motors}
+                with self._bus_lock:  # past the latch on purpose: these goals only end the motion
+                    self.bus.sync_write("Goal_Position", {m: int(round(hold[m])) for m in motors}, normalize=False)
+                time.sleep(CYCLE_S)
+                before, pos = pos, self._read("Present_Position", motors)
+                moved = {m: pos[m] - before[m] for m in motors}
+                still = still + 1 if max(map(abs, moved.values())) < 2 else 0
+                for m in motors:
+                    if abs(moved[m]) >= 2:
+                        hold[m] -= moved[m]
+            return pos, None
+        except ConnectionError as e:
+            return pos, f"the motors do not answer ({e}): if the arm still moves, cut its power"
 
     def release(self, which: str = "gripper", confirm: bool = False) -> dict:
         """Torque off. 'all' drops the arm, 'gripper' drops what the jaws hold: both need confirm=True."""
@@ -512,40 +599,46 @@ class Arm:
         if not confirm:
             raise ArmError(f"releasing {which} drops {'the arm' if which == 'all' else 'whatever the jaws hold'}: "
                            "call again with confirm=true once that is safe")
+        self.stop(f"release_torque({which}) was called")
         self.connect()
-        self.stop()
         with self._bus_lock:
             self.bus.disable_torque(GRIPPER if which == "gripper" else None, num_retry=5)
         return dict(status="released", which=which)
 
     # --- execution -----------------------------------------------------------------------------------------
-    def _adopt(self) -> tuple[dict[str, int], dict[str, int]]:
-        """Torque on with zero motion; returns (measured positions, goals to ramp from). A motor whose torque was
-        off gets goal := position. One that is on keeps the goal it holds with (that lead carries gravity), only
-        clamped to a leash around its position, so a stale goal can never bank travel."""
+    def _adopt(self) -> tuple[dict[str, int], dict[str, int], dict[str, tuple[int, int]]]:
+        """Torque on with zero motion; returns (measured positions, goals to ramp from, the span each goal may take). A
+        motor whose torque was off gets goal := position. One that is on keeps the goal it holds with (that lead carries
+        gravity), only clamped to a leash around its position, so a stale goal can never bank travel. The span is the
+        software limits, wider only as far as a joint already is outside them."""
         with self._bus_lock:
+            self.require_not_halted()
             torque = self.bus.sync_read("Torque_Enable", normalize=False, num_retry=2)
             pos = self.bus.sync_read("Present_Position", normalize=False, num_retry=2)
             held = self.bus.sync_read("Goal_Position", normalize=False, num_retry=2)
             motors = [m for m in MOTORS if not (m == GRIPPER and self.gripper_relaxed)]
             start, rewrite = dict(pos), {}
+            span = {m: (min(self.bounds[m][0], pos[m]), max(self.bounds[m][1], pos[m])) for m in MOTORS}
             for m in motors:
                 leash = GRIPPER_LEASH if m == GRIPPER else LEASH
-                start[m] = pos[m] if not torque[m] else int(np.clip(held[m], pos[m] - leash, pos[m] + leash))
+                start[m] = pos[m] if not torque[m] else int(np.clip(np.clip(held[m], pos[m] - leash, pos[m] + leash),
+                                                                    *span[m]))
                 if not torque[m] or start[m] != held[m]:
                     rewrite[m] = start[m]
             if rewrite:
-                self.bus.sync_write("Goal_Position", rewrite, normalize=False)
+                self._write_goals(rewrite)
             for m in motors:
                 if m not in self._configured:
                     limit = GRIPPER_TORQUE_LIMIT if m == GRIPPER else TORQUE_LIMIT
-                    self.bus.write("Torque_Limit", m, limit, normalize=False, num_retry=2)
-                    self.bus.write("Acceleration", m, ACCELERATION, normalize=False, num_retry=2)
-                    self.bus.write("Goal_Velocity", m, GOAL_VELOCITY, normalize=False, num_retry=2)
+                    settings = {"Torque_Limit": limit, "Acceleration": ACCELERATION, "Goal_Velocity": GOAL_VELOCITY}
+                    for name, value in settings.items():
+                        self.bus.write(name, m, value, normalize=False, num_retry=2)
                     self._configured.add(m)
                 if not torque[m]:
+                    self.require_not_halted()
+                    self._powered = True
                     self.bus.enable_torque(m, num_retry=2)
-        return pos, start
+        return pos, start, span
 
     @staticmethod
     def _progress(hist: deque, now: float, window: float) -> float:
@@ -556,6 +649,14 @@ class Arm:
         return 0.0
 
     def _run(self, path: list[dict[str, int]], speed_tps: float, tol: int, timeout_s: float) -> MoveReceipt:
+        self._hold_problem = None
+        self._at_rest.clear()
+        try:
+            return self._drive(path, speed_tps, tol, timeout_s)
+        finally:
+            self._at_rest.set()
+
+    def _drive(self, path: list[dict[str, int]], speed_tps: float, tol: int, timeout_s: float) -> MoveReceipt:
         """Ramp the goals through `path` (tick waypoints, same motors each), then compensate sag until every joint
         is within `tol` ticks of the last waypoint, supervising throughout."""
         motors = list(path[-1])
@@ -565,8 +666,11 @@ class Arm:
         max_load = {m: 0 for m in motors}
         max_temp: dict[str, int] = {}
         cycles, seg, settled, settle_start = 0, 0, 0, None
+        track: dict[str, deque] = {}
+        capped: set[str] = set()
         try:
-            pos, start = self._adopt()
+            pos, start, span = self._adopt()
+            rest_lead = {m: start[m] - pos[m] for m in motors}
             goal = {m: float(start[m]) for m in motors}
             hist = {m: deque([(t0, pos[m])]) for m in motors}
             origin = dict(pos)
@@ -577,7 +681,7 @@ class Arm:
             while status is None:
                 now = time.monotonic()
                 dt, last = min(now - last, MAX_DT), now
-                if self._stop.is_set():
+                if self.halted:
                     status = "stopped"
                     break
                 if now - t0 > timeout_s:
@@ -612,7 +716,9 @@ class Arm:
                         if abs(err) <= COMP_INNER or self._progress(hist[m], now, COMP_STUCK_S) >= 2:
                             continue
                         new = goal[m] + math.copysign(COMP_RATE * dt, err)
-                        if abs(new - pos[m]) <= COMP_CAP * LEASH:
+                        if not span[m][0] <= new <= span[m][1]:
+                            capped.add(m)  # what the load takes beyond the limit stays as a position error
+                        elif abs(new - pos[m]) <= COMP_CAP * LEASH:
                             goal[m] = new
                 self._write_goals({m: int(round(goal[m])) for m in motors})
                 pos = self._read("Present_Position", motors)
@@ -665,16 +771,19 @@ class Arm:
                     break
                 if settle_start is not None:
                     at_rest = all(self._progress(hist[m], now, 0.15) < 2 for m in motors)  # not just passing through
-                    if at_rest and max(abs(pos[m] - target[m]) for m in motors) <= tol:
+                    short = {m for m in motors if abs(pos[m] - target[m]) > tol}
+                    if at_rest and not short:
                         settled += 1
                         if settled >= SETTLE_CYCLES:
                             status = "reached"
                     else:
                         settled = 0
-                        if now - settle_start > SETTLE_TIMEOUT_S:
+                        if now - settle_start > SETTLE_TIMEOUT_S or at_rest and short <= capped:
                             status = "settled"
                 cycles += 1
                 time.sleep(max(0.0, CYCLE_S - (time.monotonic() - now)))
+        except HaltedError:
+            status = "stopped"
         except ConnectionError as e:
             status = "comm_error"
             notes.append(f"bus error, torque left on: {e}")
@@ -684,10 +793,18 @@ class Arm:
                 final = self._read("Present_Position", motors)
                 if status == "blocked":  # contact: no moving joint keeps pushing (loaded ones may sag a few ticks)
                     self._write_goals(final)
+            except HaltedError:
+                status, blocked = "stopped", None
             except ConnectionError as e:
                 notes.append(f"could not read the final position after {status}: {e}")
-        if status == "stopped":
-            self._held.set()
+        if status in ("stopped", "comm_error") and track:
+            held, self._hold_problem = self._hold(motors, goal, rest_lead, track, span)
+            final = held or final
+            if self._hold_problem is not None:
+                notes.append(self._hold_problem)
+        if status == "settled" and capped:
+            notes.append(f"{', '.join(sorted(capped))}: holding the load at the target would take a goal past the software "
+                         "limit, so it stays short of it")
         if status == "thermal_release":
             notes.append(f"an arm joint stayed >= {RELEASE_C} C: all torque released")
         want = path[-1]
@@ -717,9 +834,9 @@ class Arm:
                     timeout_s: float = 30.0) -> MoveReceipt:
         self._require_motion_ok()
         ticks = self._ticks_for(targets)
-        if GRIPPER in ticks and self.gripper_relaxed:
-            self._recover_gripper()
         with self._motion_slot():
+            if GRIPPER in ticks and self.gripper_relaxed:
+                self._recover_gripper()
             if any(m in JOINTS for m in ticks):
                 try:
                     pos = self._read("Present_Position", list(JOINTS))
@@ -849,9 +966,9 @@ class Arm:
     def grasp(self, speed_dps: float = 8.0, timeout_s: float = 20.0) -> GraspReceipt:
         """Close slowly until the jaws stall on something, squeeze GRASP_MARGIN ticks past the stall, verify."""
         self._require_motion_ok()
-        if self.gripper_relaxed:
-            self._recover_gripper()
         with self._motion_slot():
+            if self.gripper_relaxed:
+                self._recover_gripper()
             move = self._run([{GRIPPER: GRIPPER_CLOSED}], speed_dps * TICKS_PER_DEG, round(2 * TICKS_PER_DEG), timeout_s)
             if move.status != "blocked":
                 pos = self._read("Present_Position", [GRIPPER])[GRIPPER]
@@ -860,7 +977,12 @@ class Arm:
                 return GraspReceipt(False, reason, None, None, round(self.gripper_pct(pos), 1), 0, move)
             stall = self._read("Present_Position", [GRIPPER])[GRIPPER]
             hold = max(stall - GRASP_MARGIN, GRIPPER_WINDOW[0])
-            self._write_goals({GRIPPER: hold})
+            try:
+                self._write_goals({GRIPPER: hold})
+            except HaltedError:
+                move.status, move.blocked = "stopped", None
+                return GraspReceipt(False, "stop latched before the squeeze", stall, None,
+                                    round(self.gripper_pct(stall), 1), 0, move)
             time.sleep(0.4)
             g = self._read("Present_Position", [GRIPPER])[GRIPPER]
             load = abs(self._read("Present_Load", [GRIPPER])[GRIPPER])
